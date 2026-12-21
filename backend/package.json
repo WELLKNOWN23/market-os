@@ -6,7 +6,9 @@
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "dev": "tsx watch src/server.ts",
-    "start": "tsx src/server.ts"
+    "start": "node dist/server.js",
+    "build": "prisma generate && tsc --noEmit false --outDir dist",
+    "postinstall": "prisma generate"
   },
   "keywords": [],
   "author": "",
@@ -40,5 +42,6 @@
     "prisma": "^7.10.1",
     "tsx": "^4.23.16",
     "typescript": "^6.0.3"
-  }
+  },
+  "compilerOptions": {}
 }
