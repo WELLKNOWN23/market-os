@@ -1,4 +1,4 @@
-
+﻿
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import './DeveloperAdmin.css';
 
-const API_URL = 'http://localhost:5000/api';
+const API_URL = ((import.meta.env.VITE_API_URL || 'http://localhost:5000/api').replace(/\/$/, ''));
 
 const STATUS_LABEL = {
   AVAILABLE: 'Unused',
@@ -556,7 +556,7 @@ function DeveloperAdmin({ user, onLogout }: Props) {
                               <small>{key.redeemedBy.email}</small>
                             </div>
                           ) : (
-                            '—'
+                            'â€”'
                           )}
                         </td>
 
@@ -596,7 +596,7 @@ function DeveloperAdmin({ user, onLogout }: Props) {
                               </button>
                             </div>
                           ) : (
-                            <span className="admin-no-action">—</span>
+                            <span className="admin-no-action">â€”</span>
                           )}
                         </td>
                       </tr>
@@ -678,7 +678,7 @@ function DeveloperAdmin({ user, onLogout }: Props) {
           )}
 
           <footer className="admin-footer">
-            <span>© 2026 Market OS. Platform administration.</span>
+            <span>Â© 2026 Market OS. Platform administration.</span>
             <span>Signed in as {user.email}</span>
           </footer>
         </div>
@@ -688,3 +688,4 @@ function DeveloperAdmin({ user, onLogout }: Props) {
 }
 
 export default DeveloperAdmin;
+

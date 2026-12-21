@@ -123,8 +123,8 @@ type SaleCartItem = {
   quantity: number;
 };
 
-const API_URL = 'http://localhost:5000/api';
-const BACKEND_URL = 'http://localhost:5000';
+const API_URL = ((import.meta.env.VITE_API_URL || 'http://localhost:5000/api').replace(/\/$/, ''));
+const BACKEND_URL = ((import.meta.env.VITE_API_URL || 'http://localhost:5000/api').replace(/\/api\/?$/, ''));
 
 const navigation = [
   { label: 'Overview', icon: LayoutDashboard },
@@ -136,7 +136,7 @@ const navigation = [
 ] as const;
 
 const money = (amount: number) =>
-  'â‚¦' + amount.toLocaleString('en-NG');
+  '₦' + amount.toLocaleString('en-NG');
 
 function formatTime(date: string) {
   return new Date(date).toLocaleTimeString([], {
@@ -1324,7 +1324,7 @@ function App() {
 
           <label>Business name<input defaultValue={businessName} /></label>
           <label>Business type<select defaultValue="Retail"><option>Retail</option><option>Wholesale</option><option>Distribution</option><option>Food processing</option><option>Other</option></select></label>
-          <label>Preferred currency<select defaultValue="NGN"><option value="NGN">Nigerian Naira (â‚¦)</option><option value="USD">US Dollar ($)</option></select></label>
+          <label>Preferred currency<select defaultValue="NGN"><option value="NGN">Nigerian Naira (₦)</option><option value="USD">US Dollar ($)</option></select></label>
 
           <div className="settings-section second-settings">
             <div className="settings-icon"><MessageCircle size={20} /></div>
@@ -1785,7 +1785,7 @@ function App() {
                   <>
                     <label>Product name<input name="name" placeholder="e.g. Rice â€“ 50kg" required /></label>
                     <label>Category<input name="category" placeholder="e.g. Grains" required /></label>
-                    <label>Selling price (â‚¦)<input name="price" type="number" min="0" required /></label>
+                    <label>Selling price (₦)<input name="price" type="number" min="0" required /></label>
                     <label>Opening stock (units)<input name="stock" type="number" min="0" required /></label>
                   </>
                 )}
@@ -1794,7 +1794,7 @@ function App() {
                   <>
                     <label>Customer name<input name="name" placeholder="Customer or business name" required /></label>
                     <label>Phone number<input name="phone" placeholder="080..." required /></label>
-                    <label>Outstanding debt (â‚¦)<input name="debt" type="number" min="0" defaultValue="0" /></label>
+                    <label>Outstanding debt (₦)<input name="debt" type="number" min="0" defaultValue="0" /></label>
                   </>
                 )}
 
@@ -1802,7 +1802,7 @@ function App() {
                   <>
                     <label>Description<input name="description" placeholder="e.g. Transportation" required /></label>
                     <label>Category<select name="category"><option>Logistics</option><option>Utilities</option><option>Supplies</option><option>Rent</option><option>Staff</option><option>Other</option></select></label>
-                    <label>Amount (â‚¦)<input name="amount" type="number" min="1" required /></label>
+                    <label>Amount (₦)<input name="amount" type="number" min="1" required /></label>
                   </>
                 )}
 
@@ -2279,4 +2279,5 @@ function App() {
 }
 
 export default App;
+
 
