@@ -1,0 +1,19 @@
+﻿Folder PATH listing
+Volume serial number is 4833-22E1
+C:\USERS\PC\MARKETOS\FRONTEND\SRC
+|   App.css
+|   App.tsx
+|   index.css
+|   main.tsx
+|   
++---assets
+|       hero.png
+|       react.svg
+|       vite.svg
+|       
+\---components
+        Auth.css
+        Auth.tsx
+        DeveloperAdmin.css
+        DeveloperAdmin.tsx
+        

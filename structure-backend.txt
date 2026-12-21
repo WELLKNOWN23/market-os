@@ -1,0 +1,45 @@
+﻿Folder PATH listing
+Volume serial number is 4833-22E1
+C:\USERS\PC\MARKETOS\BACKEND\SRC
+|   server.ts
+|   
++---config
+|       prisma.ts
+|       
++---controllers
+|       admin.controller.ts
+|       auth.controller.ts
+|       session.controller.ts
+|       
++---generated
+|   \---prisma
+|       |   browser.ts
+|       |   client.ts
+|       |   commonInputTypes.ts
+|       |   enums.ts
+|       |   models.ts
+|       |   
+|       +---internal
+|       |       class.ts
+|       |       prismaNamespace.ts
+|       |       prismaNamespaceBrowser.ts
+|       |       
+|       \---models
+|               Business.ts
+|               BusinessMember.ts
+|               InvitationKey.ts
+|               User.ts
+|               
++---middleware
+|       auth.middleware.ts
+|       
++---routes
+|       admin.routes.ts
+|       auth.routes.ts
+|       
++---scripts
+|       bootstrap-admin.ts
+|       
+\---services
+        email.service.ts
+        
