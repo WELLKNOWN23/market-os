@@ -306,6 +306,90 @@ async function sendWithSmtp(
 }
 
 /* ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* Provider 3: Brevo API                                               */
+/* ------------------------------------------------------------------ */
+
+async function sendWithBrevo(
+  to: string,
+  content: EmailContent
+): Promise<string | null> {
+  const apiKey = process.env.BREVO_API_KEY?.trim();
+  const fromEmail = process.env.BREVO_FROM_EMAIL?.trim();
+
+  if (!apiKey || !fromEmail) {
+    console.error("Brevo configuration is missing:", {
+      hasApiKey: Boolean(apiKey),
+      hasFromEmail: Boolean(fromEmail),
+    });
+    throw new EmailDeliveryError("CONFIG_MISSING");
+  }
+
+  let response: Response;
+
+  try {
+    response = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        "api-key": apiKey,
+        accept: "application/json",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        sender: { name: "MARKET OS", email: fromEmail },
+        to: [{ email: to }],
+        subject: content.subject,
+        textContent: content.text,
+        htmlContent: content.html,
+      }),
+    });
+  } catch (error) {
+    console.error("Brevo request failed:", {
+      message: error instanceof Error ? error.message : "Network error",
+    });
+    throw new EmailDeliveryError("PROVIDER_UNAVAILABLE");
+  }
+
+  const responseText = await response.text();
+  let result: { messageId?: string; code?: string; message?: string } = {};
+
+  try {
+    result = responseText ? JSON.parse(responseText) : {};
+  } catch {
+    result = {};
+  }
+
+  if (!response.ok) {
+    const message = result.message ?? "";
+    const lowerMessage = message.toLowerCase();
+    let reason: EmailFailureReason = "UNKNOWN";
+
+    if (response.status === 401) reason = "INVALID_CREDENTIALS";
+    else if (response.status === 403) reason = "INVALID_SENDER";
+    else if (response.status === 429) reason = "RATE_LIMITED";
+    else if (response.status >= 500) reason = "PROVIDER_UNAVAILABLE";
+    else if (lowerMessage.includes("sender") || lowerMessage.includes("from")) {
+      reason = "INVALID_SENDER";
+    } else if (
+      lowerMessage.includes("recipient") ||
+      lowerMessage.includes("email address")
+    ) {
+      reason = "INVALID_RECIPIENT";
+    }
+
+    console.error("Brevo delivery failed:", {
+      reason,
+      statusCode: response.status,
+      code: result.code ?? null,
+      message: result.message ?? null,
+    });
+
+    throw new EmailDeliveryError(reason, response.status);
+  }
+
+  return result.messageId ?? null;
+}
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -319,6 +403,10 @@ export async function sendVerificationEmail(
     .toLowerCase();
 
   const content = buildVerificationContent(fullName, code);
+
+  if (provider === "brevo") {
+    return { id: await sendWithBrevo(email, content) };
+  }
 
   if (provider === "smtp") {
     return { id: await sendWithSmtp(email, content) };
@@ -383,6 +471,10 @@ export async function sendPasswordResetEmail(
     .toLowerCase();
 
   const content = buildPasswordResetContent(fullName, resetUrl);
+
+  if (provider === "brevo") {
+    return { id: await sendWithBrevo(email, content) };
+  }
 
   if (provider === "smtp") {
     return { id: await sendWithSmtp(email, content) };

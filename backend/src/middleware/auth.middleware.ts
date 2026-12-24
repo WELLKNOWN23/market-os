@@ -1,4 +1,4 @@
-
+﻿
 import type { Request, Response, NextFunction } from "express";
 import jwt, { type JwtPayload } from "jsonwebtoken";
 import { prisma } from "../config/prisma";
@@ -38,7 +38,7 @@ function clearSessionCookie(res: Response) {
   res.clearCookie(COOKIE_NAME, {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
+    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
     path: "/",
   });
 }
@@ -148,3 +148,4 @@ export function requireDeveloperAdmin(
 
   return next();
 }
+

@@ -1,7 +1,11 @@
 ﻿
 import type { Request, Response } from "express";
 import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
   createHmac,
+  randomBytes,
   randomInt,
   timingSafeEqual,
 } from "node:crypto";
@@ -16,8 +20,12 @@ import {
   sendVerificationEmail,
   type EmailFailureReason,
 } from "../services/email.service";
+import { access, mkdir, rename, unlink } from "node:fs/promises";
+import path from "node:path";
 
 const COOKIE_NAME = "marketos_token";
+const REGISTRATION_COOKIE = "marketos_registration";
+
 const SESSION_DURATION = 7 * 24 * 60 * 60 * 1000;
 const CODE_DURATION = 10 * 60 * 1000;
 const RESEND_INTERVAL = 60 * 1000;
@@ -51,6 +59,22 @@ const resendSchema = z.object({
   email: z.string().trim().email().max(255),
 });
 
+type RegistrationPayload = {
+  fullName: string;
+  email: string;
+  passwordHash: string;
+  businessName: string;
+  businessType: string;
+  phone: string;
+  address: string;
+  logoFilename: string | null;
+  invitationKeyId: string;
+  codeHash: string;
+  expiresAt: number;
+  lastSentAt: number | null;
+  attempts: number;
+};
+
 function getJwtSecret(): string {
   const secret = process.env.JWT_SECRET;
 
@@ -59,6 +83,114 @@ function getJwtSecret(): string {
   }
 
   return secret;
+}
+
+function getRegistrationEncryptionKey(): Buffer {
+  return createHash("sha256")
+    .update(`marketos-registration:${getJwtSecret()}`)
+    .digest();
+}
+
+function encryptRegistration(payload: RegistrationPayload): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv(
+    "aes-256-gcm",
+    getRegistrationEncryptionKey(),
+    iv
+  );
+
+  const encrypted = Buffer.concat([
+    cipher.update(JSON.stringify(payload), "utf8"),
+    cipher.final(),
+  ]);
+
+  const tag = cipher.getAuthTag();
+
+  return [
+    iv.toString("base64url"),
+    tag.toString("base64url"),
+    encrypted.toString("base64url"),
+  ].join(".");
+}
+
+function decryptRegistration(
+  value: unknown
+): RegistrationPayload | null {
+  if (typeof value !== "string") return null;
+
+  try {
+    const parts = value.split(".");
+    if (parts.length !== 3) return null;
+
+    const [ivValue, tagValue, encryptedValue] = parts;
+
+    const decipher = createDecipheriv(
+      "aes-256-gcm",
+      getRegistrationEncryptionKey(),
+      Buffer.from(ivValue, "base64url")
+    );
+
+    decipher.setAuthTag(Buffer.from(tagValue, "base64url"));
+
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(encryptedValue, "base64url")),
+      decipher.final(),
+    ]);
+
+    const payload = JSON.parse(
+      decrypted.toString("utf8")
+    ) as RegistrationPayload;
+
+    if (
+      typeof payload.email !== "string" ||
+      typeof payload.fullName !== "string" ||
+      typeof payload.passwordHash !== "string" ||
+      typeof payload.invitationKeyId !== "string" ||
+      typeof payload.codeHash !== "string" ||
+      typeof payload.expiresAt !== "number" ||
+      typeof payload.attempts !== "number"
+    ) {
+      return null;
+    }
+
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function setRegistrationCookie(
+  res: Response,
+  payload: RegistrationPayload
+) {
+  const remaining = Math.max(0, payload.expiresAt - Date.now());
+
+  res.cookie(
+    REGISTRATION_COOKIE,
+    encryptRegistration(payload),
+    {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === "production",
+      sameSite:
+        process.env.NODE_ENV === "production" ? "none" : "lax",
+      maxAge: remaining,
+      path: "/",
+    }
+  );
+}
+
+function clearRegistrationCookie(res: Response) {
+  res.clearCookie(REGISTRATION_COOKIE, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite:
+      process.env.NODE_ENV === "production" ? "none" : "lax",
+    path: "/",
+  });
+}
+
+function getRegistrationCookie(req: Request): RegistrationPayload | null {
+  return decryptRegistration(req.cookies?.[REGISTRATION_COOKIE]);
 }
 
 function hashVerificationCode(email: string, code: string): string {
@@ -107,7 +239,7 @@ function setSessionCookie(
   res.cookie(COOKIE_NAME, token, {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
+    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
     maxAge: SESSION_DURATION,
     path: "/",
   });
@@ -117,7 +249,7 @@ function clearSessionCookie(res: Response) {
   res.clearCookie(COOKIE_NAME, {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
+    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
     path: "/",
   });
 }
@@ -167,29 +299,99 @@ function describeEmailFailure(reason: EmailFailureReason): {
     default:
       return {
         status: 502,
-        message:
-          "We could not send the verification email. Please try again.",
+        message: "We could not send the verification email. Please try again.",
       };
   }
 }
 
-// REGISTER: CREATE PENDING REGISTRATION ONLY
+function getLogoDirectories() {
+  return {
+    pending: path.join(
+      process.cwd(),
+      "uploads",
+      "pending-business-logos"
+    ),
+    permanent: path.join(
+      process.cwd(),
+      "uploads",
+      "business-logos"
+    ),
+  };
+}
+
+async function removePendingLogo(filename: string | null) {
+  if (!filename || path.basename(filename) !== filename) return;
+
+  const { pending } = getLogoDirectories();
+
+  try {
+    await unlink(path.join(pending, filename));
+  } catch {
+    // The file may already have been removed.
+  }
+}
+
+async function moveLogoAfterVerification(
+  filename: string | null,
+  businessId: string
+): Promise<boolean> {
+  if (!filename) return true;
+
+  if (
+    path.basename(filename) !== filename ||
+    !/^[0-9a-f-]{36}\.(png|jpg|webp)$/i.test(filename)
+  ) {
+    return false;
+  }
+
+  const { pending, permanent } = getLogoDirectories();
+  const source = path.join(pending, filename);
+  const destination = path.join(permanent, filename);
+
+  try {
+    await mkdir(permanent, { recursive: true });
+
+    try {
+      await access(destination);
+    } catch {
+      try {
+        await rename(source, destination);
+      } catch (error) {
+        try {
+          await access(destination);
+        } catch {
+          throw error;
+        }
+      }
+    }
+
+    await prisma.business.update({
+      where: { id: businessId },
+      data: { logoUrl: `/uploads/business-logos/${filename}` },
+    });
+
+    return true;
+  } catch (error) {
+    console.error("Business logo finalization failed:", error);
+    return false;
+  }
+}
+// REGISTER: NO DATABASE ACCOUNT OR PENDING REGISTRATION IS CREATED.
 export async function register(req: Request, res: Response) {
+  const uploadedFilename = req.file?.filename ?? null;
+
   try {
     const parsed = registerSchema.safeParse(req.body);
 
     if (!parsed.success) {
+      await removePendingLogo(uploadedFilename);
+
       return res.status(400).json({
         success: false,
         message: "Please check your registration details.",
         errors: parsed.error.flatten().fieldErrors,
       });
     }
-
-    // Store the uploaded business logo URL.
-    const logoUrl = req.file
-      ? `/uploads/business-logos/${req.file.filename}`
-      : null;
 
     const {
       fullName,
@@ -203,104 +405,85 @@ export async function register(req: Request, res: Response) {
     } = parsed.data;
 
     const normalizedEmail = email.toLowerCase();
-    const passwordHash = await bcrypt.hash(password, 12);
+
+    const existingUser = await prisma.user.findUnique({
+      where: { email: normalizedEmail },
+      select: { id: true },
+    });
+
+    if (existingUser) {
+      await removePendingLogo(uploadedFilename);
+
+      return res.status(409).json({
+        success: false,
+        message: "An account with this email already exists.",
+      });
+    }
+
     const keyHashes = keyHashCandidates(invitationKey);
 
-    const code = generateVerificationCode();
-    const codeHash = hashVerificationCode(normalizedEmail, code);
+    const key = await prisma.invitationKey.findFirst({
+      where: {
+        keyHash: { in: keyHashes },
+      },
+    });
+
     const now = new Date();
 
-    const pending = await prisma.$transaction(async (tx) => {
-      const existingUser = await tx.user.findUnique({
-        where: { email: normalizedEmail },
-        select: { id: true },
+    if (!key) {
+      await removePendingLogo(uploadedFilename);
+
+      return res.status(409).json({
+        success: false,
+        message: "This invitation key is invalid.",
       });
+    }
 
-      if (existingUser) {
-        throw new Error("EMAIL_ALREADY_REGISTERED");
-      }
+    if (
+      key.redeemedAt ||
+      key.redeemedById ||
+      key.revokedAt ||
+      (key.expiresAt && key.expiresAt <= now)
+    ) {
+      await removePendingLogo(uploadedFilename);
 
-      const existingPending = await tx.pendingRegistration.findUnique({
-        where: { email: normalizedEmail },
-        select: { id: true },
+      return res.status(409).json({
+        success: false,
+        message:
+          "This invitation key has expired, been used, or been revoked.",
       });
+    }
 
-      if (existingPending) {
-        throw new Error("REGISTRATION_ALREADY_PENDING");
-      }
+    const passwordHash = await bcrypt.hash(password, 12);
+    const code = generateVerificationCode();
 
-      const key = await tx.invitationKey.findFirst({
-        where: {
-          keyHash: { in: keyHashes },
-        },
-      });
+    const payload: RegistrationPayload = {
+      fullName,
+      email: normalizedEmail,
+      passwordHash,
+      businessName,
+      businessType,
+      phone,
+      address,
+      logoFilename: uploadedFilename,
+      invitationKeyId: key.id,
+      codeHash: hashVerificationCode(normalizedEmail, code),
+      expiresAt: now.getTime() + CODE_DURATION,
+      lastSentAt: null,
+      attempts: 0,
+    };
 
-      if (!key) {
-        throw new Error("INVALID_INVITATION_KEY");
-      }
-
-      if (
-        key.redeemedAt ||
-        key.redeemedById ||
-        key.revokedAt ||
-        (key.expiresAt && key.expiresAt <= now)
-      ) {
-        throw new Error("INVITATION_KEY_UNAVAILABLE");
-      }
-
-      const existingReservation =
-        await tx.pendingRegistration.findUnique({
-          where: { invitationKeyId: key.id },
-          select: { id: true },
-        });
-
-      if (existingReservation) {
-        throw new Error("INVITATION_KEY_RESERVED");
-      }
-
-      return tx.pendingRegistration.create({
-        data: {
-          fullName,
-          email: normalizedEmail,
-          passwordHash,
-          businessName,
-          businessType,
-          phone,
-          address,
-          logoUrl,
-          invitationKeyId: key.id,
-          emailVerificationCodeHash: codeHash,
-          emailVerificationExpiresAt: new Date(
-            now.getTime() + CODE_DURATION
-          ),
-          emailVerificationLastSentAt: null,
-          emailVerificationAttempts: 0,
-        },
-      });
-    });
+    setRegistrationCookie(res, payload);
 
     let emailSent = false;
 
     try {
-      await sendVerificationEmail(
-        normalizedEmail,
-        fullName,
-        code
-      );
-
+      await sendVerificationEmail(normalizedEmail, fullName, code);
       emailSent = true;
-
-      await prisma.pendingRegistration.update({
-        where: { id: pending.id },
-        data: {
-          emailVerificationLastSentAt: new Date(),
-        },
-      });
+      payload.lastSentAt = Date.now();
+      setRegistrationCookie(res, payload);
     } catch (emailError) {
-      console.error(
-        "Registration email delivery failed:",
-        emailError
-      );
+      console.error("Registration email delivery failed:", emailError);
     }
 
     return res.status(201).json({
@@ -308,47 +491,15 @@ export async function register(req: Request, res: Response) {
       verificationRequired: true,
       emailSent,
       message: emailSent
-        ? "Registration started. Check your email for your six-digit verification code."
-        : "Your registration is pending, but the email could not be delivered. Please try Resend code.",
+        ? "A six-digit verification code has been sent. Your account will be created after verification."
+        : "Your registration details are temporarily saved securely. We could not deliver the code, so please try Resend code.",
       user: {
-        fullName: pending.fullName,
-        email: pending.email,
+        fullName,
+        email: normalizedEmail,
       },
     });
   } catch (error) {
-    if (error instanceof Error) {
-      const messages: Record<string, string> = {
-        EMAIL_ALREADY_REGISTERED:
-          "An account with this email already exists.",
-        REGISTRATION_ALREADY_PENDING:
-          "A registration with this email is already awaiting verification. Please use Resend code.",
-        INVALID_INVITATION_KEY:
-          "This invitation key is invalid.",
-        INVITATION_KEY_UNAVAILABLE:
-          "This invitation key has expired, been used, or been revoked.",
-        INVITATION_KEY_RESERVED:
-          "This invitation key is currently reserved by another pending registration.",
-      };
-
-      if (messages[error.message]) {
-        return res.status(409).json({
-          success: false,
-          message: messages[error.message],
-        });
-      }
-    }
-
-    if (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      error.code === "P2002"
-    ) {
-      return res.status(409).json({
-        success: false,
-        message:
-          "This email or invitation key is already in use or reserved.",
-      });
-    }
-
+    await removePendingLogo(uploadedFilename);
     console.error("Registration error:", error);
 
     return res.status(500).json({
@@ -358,7 +509,7 @@ export async function register(req: Request, res: Response) {
   }
 }
 
-// VERIFY EMAIL AND CREATE THE REAL ACCOUNT
+// VERIFY EMAIL: CREATE USER, BUSINESS AND MEMBERSHIP ONLY AFTER VERIFICATION.
 export async function verifyEmail(req: Request, res: Response) {
   try {
     const parsed = verificationSchema.safeParse(req.body);
@@ -374,67 +525,29 @@ export async function verifyEmail(req: Request, res: Response) {
     const codeHash = hashVerificationCode(email, parsed.data.code);
     const now = new Date();
 
-    const pending = await prisma.pendingRegistration.findUnique({
-      where: { email },
-    });
+    const registration = getRegistrationCookie(req);
 
-    // Support older accounts created before pending registration
-    // was introduced. Their existing verification records are preserved.
-    if (!pending) {
-      const legacyUser = await prisma.user.findUnique({
-        where: { email },
-      });
+    if (registration && registration.email === email) {
+      if (registration.expiresAt <= now.getTime()) {
+        clearRegistrationCookie(res);
+        await removePendingLogo(registration.logoFilename);
 
-      if (!legacyUser) {
         return res.status(400).json({
           success: false,
-          message: "Invalid verification request.",
+          message: "Your registration has expired. Please start again.",
         });
       }
 
-      if (legacyUser.emailVerified) {
-        return res.json({
-          success: true,
-          message: "Your email is already verified. You can sign in.",
-        });
-      }
-
-      if (
-        !legacyUser.emailVerificationCodeHash ||
-        !legacyUser.emailVerificationExpiresAt ||
-        legacyUser.emailVerificationExpiresAt <= now
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "Your verification code has expired. Request a new code.",
-        });
-      }
-
-      if (legacyUser.emailVerificationAttempts >= MAX_CODE_ATTEMPTS) {
+      if (registration.attempts >= MAX_CODE_ATTEMPTS) {
         return res.status(429).json({
           success: false,
-          message: "Too many incorrect attempts. Request a new code.",
+          message: "Too many incorrect attempts. Please start registration again.",
         });
       }
 
-      if (
-        !safeCompare(
-          codeHash,
-          legacyUser.emailVerificationCodeHash
-        )
-      ) {
-        await prisma.user.updateMany({
-          where: {
-            id: legacyUser.id,
-            emailVerified: false,
-            emailVerificationAttempts: {
-              lt: MAX_CODE_ATTEMPTS,
-            },
-          },
-          data: {
-            emailVerificationAttempts: { increment: 1 },
-          },
-        });
+      if (!safeCompare(codeHash, registration.codeHash)) {
+        registration.attempts += 1;
+        setRegistrationCookie(res, registration);
 
         return res.status(400).json({
           success: false,
@@ -442,41 +555,183 @@ export async function verifyEmail(req: Request, res: Response) {
         });
       }
 
-      const updated = await prisma.user.updateMany({
-        where: {
-          id: legacyUser.id,
-          emailVerified: false,
-          emailVerificationCodeHash:
-            legacyUser.emailVerificationCodeHash,
-          emailVerificationExpiresAt: { gt: now },
-          emailVerificationAttempts: {
-            lt: MAX_CODE_ATTEMPTS,
-          },
-        },
-        data: {
+      const existingUser = await prisma.user.findUnique({
+        where: { email },
+        select: {
+          id: true,
           emailVerified: true,
-          emailVerificationCodeHash: null,
-          emailVerificationExpiresAt: null,
-          emailVerificationLastSentAt: null,
-          emailVerificationAttempts: 0,
+          redeemedKey: { select: { id: true } },
+          businessMemberships: {
+            where: { role: "OWNER" },
+            select: {
+              business: { select: { id: true, name: true } },
+            },
+          },
         },
       });
 
-      if (updated.count !== 1) {
-        return res.status(400).json({
-          success: false,
-          message: "Verification failed. Request a new code.",
+      if (existingUser) {
+        const recoveredBusiness =
+          existingUser.emailVerified &&
+          existingUser.redeemedKey?.id === registration.invitationKeyId
+            ? existingUser.businessMemberships.find(
+                (membership) =>
+                  membership.business.name === registration.businessName
+              )?.business
+            : undefined;
+
+        if (!recoveredBusiness) {
+          throw new Error("EMAIL_ALREADY_REGISTERED");
+        }
+
+        const logoFinalized = await moveLogoAfterVerification(
+          registration.logoFilename,
+          recoveredBusiness.id
+        );
+
+        if (!logoFinalized) {
+          return res.status(503).json({
+            success: false,
+            message:
+              "Your account was created, but logo setup is still pending. Please retry verification.",
+          });
+        }
+
+        clearRegistrationCookie(res);
+
+        return res.json({
+          success: true,
+          message:
+            "Email verified successfully. Your account has been created. You can now sign in.",
         });
       }
 
+      const result = await prisma.$transaction(async (tx) => {
+        const existingUser = await tx.user.findUnique({
+          where: { email },
+          select: { id: true },
+        });
+
+        if (existingUser) {
+          throw new Error("EMAIL_ALREADY_REGISTERED");
+        }
+
+        const transactionTime = new Date();
+
+        const key = await tx.invitationKey.findUnique({
+          where: { id: registration.invitationKeyId },
+        });
+
+        if (
+          !key ||
+          key.redeemedAt ||
+          key.redeemedById ||
+          key.revokedAt ||
+          (key.expiresAt && key.expiresAt <= transactionTime)
+        ) {
+          throw new Error("INVITATION_KEY_UNAVAILABLE");
+        }
+
+        const newUser = await tx.user.create({
+          data: {
+            fullName: registration.fullName,
+            email: registration.email,
+            passwordHash: registration.passwordHash,
+            role: "USER",
+            isActive: true,
+            emailVerified: true,
+            tokenVersion: 0,
+          },
+        });
+
+        const business = await tx.business.create({
+          data: {
+            name: registration.businessName,
+            businessType: registration.businessType,
+            phone: registration.phone,
+            address: registration.address,
+            logoUrl: null,
+          },
+        });
+
+        await tx.businessMember.create({
+          data: {
+            userId: newUser.id,
+            businessId: business.id,
+            role: "OWNER",
+          },
+        });
+
+        const redemption = await tx.invitationKey.updateMany({
+          where: {
+            id: key.id,
+            redeemedAt: null,
+            redeemedById: null,
+            revokedAt: null,
+            OR: [
+              { expiresAt: null },
+              { expiresAt: { gt: transactionTime } },
+            ],
+          },
+          data: {
+            redeemedById: newUser.id,
+            redeemedAt: transactionTime,
+          },
+        });
+
+        if (redemption.count !== 1) {
+          throw new Error("INVITATION_KEY_UNAVAILABLE");
+        }
+
+        return {
+          businessId: business.id,
+        };
+      });
+
+      const logoFinalized = await moveLogoAfterVerification(
+        registration.logoFilename,
+        result.businessId
+      );
+
+      if (!logoFinalized) {
+        return res.status(503).json({
+          success: false,
+          message:
+            "Your account was created, but logo setup is still pending. Please retry verification.",
+        });
+      }
+
+      clearRegistrationCookie(res);
       return res.json({
         success: true,
-        message: "Email verified successfully. You can now sign in.",
+        message:
+          "Email verified successfully. Your account has been created. You can now sign in.",
+      });
+    }
+
+    // Preserve verification for existing users created before this flow.
+    const legacyUser = await prisma.user.findUnique({
+      where: { email },
+    });
+
+    if (!legacyUser) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid verification request. Please start registration again.",
+      });
+    }
+
+    if (legacyUser.emailVerified) {
+      return res.json({
+        success: true,
+        message: "Your email is already verified. You can sign in.",
       });
     }
 
     if (
-      pending.emailVerificationExpiresAt <= now
+      !legacyUser.emailVerificationCodeHash ||
+      !legacyUser.emailVerificationExpiresAt ||
+      legacyUser.emailVerificationExpiresAt <= now
     ) {
       return res.status(400).json({
         success: false,
@@ -484,7 +739,7 @@ export async function verifyEmail(req: Request, res: Response) {
       });
     }
 
-    if (pending.emailVerificationAttempts >= MAX_CODE_ATTEMPTS) {
+    if (legacyUser.emailVerificationAttempts >= MAX_CODE_ATTEMPTS) {
       return res.status(429).json({
         success: false,
         message: "Too many incorrect attempts. Request a new code.",
@@ -492,17 +747,13 @@ export async function verifyEmail(req: Request, res: Response) {
     }
 
     if (
-      !safeCompare(
-        codeHash,
-        pending.emailVerificationCodeHash
-      )
+      !safeCompare(codeHash, legacyUser.emailVerificationCodeHash)
     ) {
-      await prisma.pendingRegistration.updateMany({
+      await prisma.user.updateMany({
         where: {
-          id: pending.id,
-          emailVerificationAttempts: {
-            lt: MAX_CODE_ATTEMPTS,
-          },
+          id: legacyUser.id,
+          emailVerified: false,
+          emailVerificationAttempts: { lt: MAX_CODE_ATTEMPTS },
         },
         data: {
           emailVerificationAttempts: { increment: 1 },
@@ -515,120 +766,42 @@ export async function verifyEmail(req: Request, res: Response) {
       });
     }
 
-    await prisma.$transaction(async (tx) => {
-      const currentPending =
-        await tx.pendingRegistration.findUnique({
-          where: { id: pending.id },
-        });
-
-      if (
-        !currentPending ||
-        currentPending.emailVerificationCodeHash !==
-          pending.emailVerificationCodeHash ||
-        currentPending.emailVerificationExpiresAt <= new Date() ||
-        currentPending.emailVerificationAttempts >=
-          MAX_CODE_ATTEMPTS
-      ) {
-        throw new Error("VERIFICATION_EXPIRED");
-      }
-
-      const existingUser = await tx.user.findUnique({
-        where: { email },
-        select: { id: true },
-      });
-
-      if (existingUser) {
-        throw new Error("EMAIL_ALREADY_REGISTERED");
-      }
-
-      const key = await tx.invitationKey.findUnique({
-        where: {
-          id: currentPending.invitationKeyId,
-        },
-      });
-
-      const transactionTime = new Date();
-
-      if (
-        !key ||
-        key.redeemedAt ||
-        key.redeemedById ||
-        key.revokedAt ||
-        (key.expiresAt && key.expiresAt <= transactionTime)
-      ) {
-        throw new Error("INVITATION_KEY_UNAVAILABLE");
-      }
-
-      const newUser = await tx.user.create({
-        data: {
-          fullName: currentPending.fullName,
-          email: currentPending.email,
-          passwordHash: currentPending.passwordHash,
-          role: "USER",
-          isActive: true,
-          emailVerified: true,
-          tokenVersion: 0,
-        },
-      });
-
-      const business = await tx.business.create({
-        data: {
-          name: currentPending.businessName,
-          businessType: currentPending.businessType,
-          phone: currentPending.phone,
-          address: currentPending.address,
-          logoUrl: currentPending.logoUrl,
-        },
-      });
-
-      await tx.businessMember.create({
-        data: {
-          userId: newUser.id,
-          businessId: business.id,
-          role: "OWNER",
-        },
-      });
-
-      const redemption = await tx.invitationKey.updateMany({
-        where: {
-          id: key.id,
-          redeemedAt: null,
-          redeemedById: null,
-          revokedAt: null,
-          OR: [
-            { expiresAt: null },
-            { expiresAt: { gt: transactionTime } },
-          ],
-        },
-        data: {
-          redeemedById: newUser.id,
-          redeemedAt: transactionTime,
-        },
-      });
-
-      if (redemption.count !== 1) {
-        throw new Error("INVITATION_KEY_UNAVAILABLE");
-      }
-
-      await tx.pendingRegistration.delete({
-        where: { id: currentPending.id },
-      });
+    const updated = await prisma.user.updateMany({
+      where: {
+        id: legacyUser.id,
+        emailVerified: false,
+        emailVerificationCodeHash:
+          legacyUser.emailVerificationCodeHash,
+        emailVerificationExpiresAt: { gt: now },
+        emailVerificationAttempts: { lt: MAX_CODE_ATTEMPTS },
+      },
+      data: {
+        emailVerified: true,
+        emailVerificationCodeHash: null,
+        emailVerificationExpiresAt: null,
+        emailVerificationLastSentAt: null,
+        emailVerificationAttempts: 0,
+      },
     });
+
+    if (updated.count !== 1) {
+      return res.status(400).json({
+        success: false,
+        message: "Verification failed. Request a new code.",
+      });
+    }
 
     return res.json({
       success: true,
-      message: "Email verified successfully. Your account has been created. You can now sign in.",
+      message: "Email verified successfully. You can now sign in.",
     });
   } catch (error) {
     if (error instanceof Error) {
-      if (error.message === "VERIFICATION_EXPIRED") {
-        return res.status(400).json({
-          success: false,
-          message: "Verification failed. Request a new code and try again.",
-        });
-      }
-
       if (error.message === "INVITATION_KEY_UNAVAILABLE") {
+        const registration = getRegistrationCookie(req);
+        clearRegistrationCookie(res);
+        await removePendingLogo(registration?.logoFilename ?? null);
+
         return res.status(409).json({
           success: false,
           message:
@@ -637,11 +810,25 @@ export async function verifyEmail(req: Request, res: Response) {
       }
 
       if (error.message === "EMAIL_ALREADY_REGISTERED") {
+        clearRegistrationCookie(res);
+
         return res.status(409).json({
           success: false,
           message: "An account with this email already exists.",
         });
       }
+    }
+
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === "P2002"
+    ) {
+      clearRegistrationCookie(res);
+
+      return res.status(409).json({
+        success: false,
+        message: "An account with this email already exists.",
+      });
     }
 
     console.error("Email verification error:", error);
@@ -669,41 +856,27 @@ export async function resendVerificationCode(
     }
 
     const email = parsed.data.email.toLowerCase();
+    const registration = getRegistrationCookie(req);
 
-    const pending = await prisma.pendingRegistration.findUnique({
-      where: { email },
-    });
+    if (registration && registration.email === email) {
+      const now = Date.now();
 
-    if (!pending) {
-      // Preserve resend support for legacy unverified users.
-      const legacyUser = await prisma.user.findUnique({
-        where: { email },
-      });
+      if (registration.expiresAt <= now) {
+        clearRegistrationCookie(res);
+        await removePendingLogo(registration.logoFilename);
 
-      if (
-        !legacyUser ||
-        !legacyUser.isActive ||
-        legacyUser.emailVerified
-      ) {
-        return res.json({
-          success: true,
-          message: RESEND_NEUTRAL_MESSAGE,
+        return res.status(400).json({
+          success: false,
+          message: "Your registration has expired. Please start again.",
         });
       }
 
-      const now = new Date();
-
       if (
-        legacyUser.emailVerificationLastSentAt &&
-        now.getTime() -
-          legacyUser.emailVerificationLastSentAt.getTime() <
-          RESEND_INTERVAL
+        registration.lastSentAt &&
+        now - registration.lastSentAt < RESEND_INTERVAL
       ) {
         const waitSeconds = Math.ceil(
-          (RESEND_INTERVAL -
-            (now.getTime() -
-              legacyUser.emailVerificationLastSentAt.getTime())) /
-            1000
+          (RESEND_INTERVAL - (now - registration.lastSentAt)) / 1000
         );
 
         return res.status(429).json({
@@ -713,12 +886,11 @@ export async function resendVerificationCode(
       }
 
       const code = generateVerificationCode();
-      const codeHash = hashVerificationCode(email, code);
 
       try {
         await sendVerificationEmail(
           email,
-          legacyUser.fullName,
+          registration.fullName,
           code
         );
       } catch (emailError) {
@@ -735,18 +907,29 @@ export async function resendVerificationCode(
         throw emailError;
       }
 
-      await prisma.user.update({
-        where: { id: legacyUser.id },
-        data: {
-          emailVerificationCodeHash: codeHash,
-          emailVerificationExpiresAt: new Date(
-            now.getTime() + CODE_DURATION
-          ),
-          emailVerificationLastSentAt: now,
-          emailVerificationAttempts: 0,
-        },
-      });
+      registration.codeHash = hashVerificationCode(email, code);
+      registration.expiresAt = now + CODE_DURATION;
+      registration.lastSentAt = now;
+      registration.attempts = 0;
 
+      setRegistrationCookie(res, registration);
+
+      return res.json({
+        success: true,
+        message: "A new verification code has been sent to your email.",
+      });
+    }
+
+    // Preserve resend support for legacy unverified users.
+    const legacyUser = await prisma.user.findUnique({
+      where: { email },
+    });
+
+    if (
+      !legacyUser ||
+      !legacyUser.isActive ||
+      legacyUser.emailVerified
+    ) {
       return res.json({
         success: true,
         message: RESEND_NEUTRAL_MESSAGE,
@@ -756,16 +939,16 @@ export async function resendVerificationCode(
     const now = new Date();
 
     if (
-      pending.emailVerificationLastSentAt &&
+      legacyUser.emailVerificationLastSentAt &&
       now.getTime() -
-        pending.emailVerificationLastSentAt.getTime() <
+        legacyUser.emailVerificationLastSentAt.getTime() <
         RESEND_INTERVAL
     ) {
       const waitSeconds = Math.ceil(
         (RESEND_INTERVAL -
           (now.getTime() -
-            pending.emailVerificationLastSentAt.getTime())) /
-          1000
+            legacyUser.emailVerificationLastSentAt.getTime())) /
+            1000
       );
 
       return res.status(429).json({
@@ -778,11 +961,7 @@ export async function resendVerificationCode(
     const codeHash = hashVerificationCode(email, code);
 
     try {
-      await sendVerificationEmail(
-        email,
-        pending.fullName,
-        code
-      );
+      await sendVerificationEmail(email, legacyUser.fullName, code);
     } catch (emailError) {
       if (emailError instanceof EmailDeliveryError) {
         const failure = describeEmailFailure(emailError.reason);
@@ -797,8 +976,8 @@ export async function resendVerificationCode(
       throw emailError;
     }
 
-    await prisma.pendingRegistration.update({
-      where: { id: pending.id },
+    await prisma.user.update({
+      where: { id: legacyUser.id },
       data: {
         emailVerificationCodeHash: codeHash,
         emailVerificationExpiresAt: new Date(
@@ -906,3 +1085,4 @@ export function logout(_req: Request, res: Response) {
     message: "You have been logged out.",
   });
 }
+

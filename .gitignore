@@ -11,3 +11,12 @@ dist/
 **/.firebase/
 **/uploads/
 **/src/generated/prisma/
+
+backups/
+backup-*/
+marketos-auth-backup/
+*.before-*
+*.dump
+backend/400
+backend/*.sql
+backend/check-admin.ts

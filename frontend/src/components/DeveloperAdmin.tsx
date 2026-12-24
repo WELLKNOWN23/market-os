@@ -1,4 +1,4 @@
-﻿
+
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
@@ -678,7 +678,7 @@ function DeveloperAdmin({ user, onLogout }: Props) {
           )}
 
           <footer className="admin-footer">
-            <span>Â© 2026 Market OS. Platform administration.</span>
+            <span>© 2026 Market OS. Platform administration.</span>
             <span>Signed in as {user.email}</span>
           </footer>
         </div>

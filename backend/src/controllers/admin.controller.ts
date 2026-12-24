@@ -6,7 +6,7 @@ import { generateInvitationKey, hashKey } from "../lib/keys";
 
 const createKeySchema = z.object({
   label: z.string().trim().max(80).optional(),
-  expiresInDays: z.number().int().min(1).max(365).default(30),
+  expiresInDays: z.number().int().min(1).max(365).nullable().default(30),
 });
 
 export async function createInvitationKey(req: Request, res: Response) {
@@ -32,8 +32,8 @@ export async function createInvitationKey(req: Request, res: Response) {
 
     const key = generateInvitationKey();
 
-    const expiresAt = new Date(
-      Date.now() + parsed.data.expiresInDays * 86400000
+    const expiresAt = parsed.data.expiresInDays === null ? null : new Date(
+      Date.now() + (parsed.data.expiresInDays ?? 30) * 86400000
     );
 
     const invitation = await prisma.invitationKey.create({
@@ -203,3 +203,4 @@ export async function logoutAllUsers(req: Request, res: Response) {
     });
   }
 }
+

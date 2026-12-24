@@ -1,4 +1,4 @@
-﻿
+
 import { useEffect, useState } from 'react';
 import {
   LayoutDashboard, ShoppingCart, Package, Users, Wallet,
@@ -57,6 +57,7 @@ type Expense = {
   description: string;
   category: string;
   amount: number;
+  createdAt: string;
 };
 
 type AuthUser = {
@@ -116,6 +117,7 @@ type ApiExpense = {
   description: string;
   category: string;
   amount: string | number;
+  createdAt: string;
 };
 
 type SaleCartItem = {
@@ -219,6 +221,8 @@ function App() {
   const [active, setActive] = useState<Page>('Overview');
   const [menuOpen, setMenuOpen] = useState(false);
   const [search, setSearch] = useState('');
+  const [reportStart, setReportStart] = useState(new Date().toISOString().slice(0, 10));
+  const [reportEnd, setReportEnd] = useState(new Date().toISOString().slice(0, 10));
 
   const [sales, setSales] = useState<Sale[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
@@ -269,12 +273,13 @@ function App() {
 
   function updateSaleQuantity(productId: string, quantity: number) {
     const product = products.find(p => p.id === productId);
-
     if (!product) return;
+
+    if (product.stock < 1) return;
 
     const safeQuantity = Math.max(
       1,
-      Math.min(Math.floor(quantity) || 1, product.stock)
+      Math.min(Math.floor(quantity || 1), Math.floor(product.stock))
     );
 
     setSaleCart(prev =>
@@ -396,6 +401,8 @@ function App() {
           description: expense.description,
           category: expense.category,
           amount: Number(expense.amount),
+        createdAt: expense.createdAt,
+
         })));
       } catch (error) {
         console.error('Business records loading failed:', error);
@@ -729,6 +736,7 @@ function App() {
         description: expense.description,
         category: expense.category,
         amount: Number(expense.amount),
+        createdAt: expense.createdAt,
       }, ...prev]);
 
       setModal(null);
@@ -1217,15 +1225,88 @@ function App() {
     );
   }
 
+  async function downloadReport(format: 'pdf' | 'excel') {
+    try {
+      const response = await fetch(`${API_URL}/business/report/${format}?start=${encodeURIComponent(reportStart)}&end=${encodeURIComponent(reportEnd + 'T23:59:59.999')}`, {
+        credentials: 'include',
+      });
+
+      if (!response.ok) {
+        throw new Error('Report download failed.');
+      }
+
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `market-os-report.${format === 'pdf' ? 'pdf' : 'xlsx'}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'Download failed.');
+    }
+  }
+
   function renderReports() {
+    const startDate = new Date(reportStart + 'T00:00:00');
+    const endDate = new Date(reportEnd + 'T23:59:59.999');
+
+    const reportSales = sales.filter(sale => {
+      const date = new Date(sale.createdAt);
+      return date >= startDate && date <= endDate;
+    });
+
+    const reportExpenses = expenses.filter(expense => {
+      const date = new Date(expense.createdAt);
+      return date >= startDate && date <= endDate;
+    });
+
+    const reportRevenue = reportSales.reduce((sum, sale) => sum + sale.amount, 0);
+    const reportExpenseTotal = reportExpenses.reduce((sum, expense) => sum + expense.amount, 0);
+
     return (
       <>
-        <PageHeader title="Business reports" description="A clearer picture of your business performance." action="Download report" onAction={() => window.print()} />
+        <PageHeader title="Business reports" description="A clearer picture of your business performance." action="Download PDF" onAction={() => downloadReport('pdf')} />
+
+        <div className="report-actions">
+          <select
+            defaultValue="custom"
+            onChange={event => {
+              const today = new Date();
+              const end = today.toISOString().slice(0, 10);
+              const start = new Date(today);
+
+              if (event.target.value === 'daily') {
+                setReportStart(end);
+                setReportEnd(end);
+              } else if (event.target.value === 'weekly') {
+                start.setDate(today.getDate() - 6);
+                setReportStart(start.toISOString().slice(0, 10));
+                setReportEnd(end);
+              } else if (event.target.value === 'monthly') {
+                start.setDate(1);
+                setReportStart(start.toISOString().slice(0, 10));
+                setReportEnd(end);
+              }
+            }}
+          >
+            <option value="daily">Daily</option>
+            <option value="weekly">Weekly</option>
+            <option value="monthly">Monthly</option>
+            <option value="custom">Custom date range</option>
+          </select>
+          <label>From <input type="date" value={reportStart} onChange={event => setReportStart(event.target.value)} /></label>
+          <label>To <input type="date" value={reportEnd} onChange={event => setReportEnd(event.target.value)} /></label>
+          <button onClick={() => downloadReport('pdf')}>Download PDF</button>
+          <button onClick={() => downloadReport('excel')}>Download Excel</button>
+        </div>
 
         <section className="metrics-grid">
-          <StatCard label="Recorded revenue" value={money(totalSales)} icon={TrendingUp} color="green" note="All recorded sales" />
-          <StatCard label="Recorded expenses" value={money(totalExpenses)} icon={Wallet} color="orange" note="All recorded expenses" />
-          <StatCard label="Sales less expenses" value={money(totalSales - totalExpenses)} icon={ChartNoAxesCombined} color="blue" note="Not net accounting profit" />
+          <StatCard label="Recorded revenue" value={money(reportRevenue)} icon={TrendingUp} color="green" note={`${reportSales.length} sales in selected period`} />
+          <StatCard label="Recorded expenses" value={money(reportExpenseTotal)} icon={Wallet} color="orange" note={`${reportExpenses.length} expenses in selected period`} />
+          <StatCard label="Sales less expenses" value={money(reportRevenue - reportExpenseTotal)} icon={ChartNoAxesCombined} color="blue" note="Not net accounting profit" />
           <StatCard label="Outstanding debt" value={money(totalDebt)} icon={Receipt} color="purple" note="Customer balances" />
         </section>
 
@@ -1236,10 +1317,10 @@ function App() {
           </div>
 
           <div className="report-list">
-            <div><span>Sales transactions</span><strong>{sales.length}</strong></div>
+            <div><span>Sales transactions</span><strong>{reportSales.length}</strong></div>
             <div><span>Products in inventory</span><strong>{products.length}</strong></div>
             <div><span>Registered customers</span><strong>{customers.length}</strong></div>
-            <div><span>Expense entries</span><strong>{expenses.length}</strong></div>
+            <div><span>Expense entries</span><strong>{reportExpenses.length}</strong></div>
             <div><span>Low-stock products</span><strong>{lowStock}</strong></div>
           </div>
 
@@ -1250,7 +1331,6 @@ function App() {
       </>
     );
   }
-
   function renderAI() {
     return (
       <>
@@ -1441,7 +1521,7 @@ function App() {
                     width: '100%',
                     height: '100%',
                     objectFit: 'cover',
-                    borderRadius: 'inherit',
+                    borderRadius: '50%',
                   }}
                 />
               ) : (
@@ -1586,8 +1666,8 @@ function App() {
             {pageContent}
 
             <footer className="footer">
-              <span>Â© 2026 Market OS. Built for African businesses.</span>
-              <span>Made for growth <span className="footer-heart">â™¥</span></span>
+              <span>© 2026 Market OS. Built for African businesses.</span>
+              <span>Made for growth <span className="footer-heart">♥</span></span>
             </footer>
           </div>
         </main>
@@ -1694,7 +1774,7 @@ function App() {
                             value={product.id}
                             disabled={product.stock <= 0}
                           >
-                            {product.name} â€” {money(product.price)} ({product.stock} available)
+                            {product.name} — {money(product.price)} ({product.stock} available)
                           </option>
                         ))}
                       </select>
@@ -1734,8 +1814,10 @@ function App() {
                                   <input
                                     type="number"
                                     min="1"
+                                    step="1"
                                     max={product.stock}
                                     value={item.quantity}
+                                    onFocus={e => e.currentTarget.select()}
                                     onChange={e =>
                                       updateSaleQuantity(
                                         item.productId,
@@ -1783,10 +1865,10 @@ function App() {
 
                 {modal === 'product' && (
                   <>
-                    <label>Product name<input name="name" placeholder="e.g. Rice â€“ 50kg" required /></label>
+                    <label>Product name<input name="name" placeholder="e.g. Rice – 50kg" required /></label>
                     <label>Category<input name="category" placeholder="e.g. Grains" required /></label>
                     <label>Selling price (₦)<input name="price" type="number" min="0" required /></label>
-                    <label>Opening stock (units)<input name="stock" type="number" min="0" required /></label>
+                    <label>Opening stock (units)<input name="stock" type="number" min="0" step="1" required /></label>
                   </>
                 )}
 
@@ -1868,15 +1950,15 @@ function App() {
                   style={{
                     width: 82,
                     height: 82,
-                    objectFit: 'contain',
-                    borderRadius: 12,
+                    objectFit: 'cover',
+                    borderRadius: '50%',
                   }}
                 />
               ) : (
                 <div style={{
                   width: 82,
                   height: 82,
-                  borderRadius: 12,
+                  borderRadius: '50%',
                   background: '#008751',
                   color: '#fff',
                   display: 'flex',

@@ -1,4 +1,4 @@
-﻿
+
 import { useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 import {
@@ -656,7 +656,7 @@ export default function Auth({ onAuthenticated }: AuthProps) {
 
         <footer className="auth-visual-footer">
           <span>ONE WORKSPACE. BETTER DECISIONS.</span>
-          <span>Â© 2026 MARKET OS</span>
+          <span>© 2026 MARKET OS</span>
         </footer>
       </aside>
 
@@ -772,7 +772,7 @@ export default function Auth({ onAuthenticated }: AuthProps) {
 
                 <h2>
                   {mode === 'signup'
-                    ? 'Letâ€™s get your business set up.'
+                    ? 'Let’s get your business set up.'
                     : mode === 'forgot'
                       ? 'Forgot your password?'
                       : mode === 'reset'
@@ -1003,7 +1003,7 @@ export default function Auth({ onAuthenticated }: AuthProps) {
                     </div>
 
                     <p className="auth-logo-note">
-                      PNG, JPG or WebP Â· Maximum 2MB
+                      PNG, JPG or WebP · Maximum 2MB
                     </p>
 
                     <div className="auth-section-heading auth-account-heading">

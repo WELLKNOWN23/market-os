@@ -1,4 +1,5 @@
-
+import PDFDocument from "pdfkit";
+import ExcelJS from "exceljs";
 import type { Request, Response } from "express";
 import { z } from "zod";
 import { prisma } from "../config/prisma";
@@ -71,6 +72,7 @@ const productSchema = z.object({
   category: z.string().trim().min(1).max(100),
   price: z.number().finite().min(0),
   stock: z.number().int().min(0),
+  lowStockAt: z.number().int().min(0).default(10),
 });
 
 const customerSchema = z.object({
@@ -144,7 +146,7 @@ export async function createSale(req: Request, res: Response) {
 
     const customer = parsed.data.customer || "Walk-in customer";
 
-    // Combine duplicate products into one quantity.
+    // Combine duplicate products using whole-number quantities.
     const quantityMap = new Map<string, number>();
 
     for (const item of parsed.data.items) {
@@ -167,7 +169,6 @@ export async function createSale(req: Request, res: Response) {
       productId,
       quantity,
     }));
-
     // All inventory updates and sale creation happen
     // inside one transaction.
     const sale = await prisma.$transaction(async (tx) => {
@@ -512,5 +513,149 @@ export async function createExpense(req: Request, res: Response) {
       success: false,
       message: "Unable to save expense.",
     });
+  }
+}
+
+// BUSINESS PERFORMANCE REPORT
+
+export async function getBusinessReport(req: Request, res: Response) {
+  try {
+    const businessId = await requireBusiness(req, res);
+    if (!businessId) return;
+
+    const start = req.query.start ? new Date(String(req.query.start)) : new Date(new Date().setHours(0, 0, 0, 0));
+    const end = req.query.end ? new Date(String(req.query.end)) : new Date();
+
+    if (isNaN(start.getTime()) || isNaN(end.getTime()) || start > end) {
+      return res.status(400).json({ success: false, message: "Invalid report date range." });
+    }
+
+    const [sales, expenses, products, customers] = await Promise.all([
+      prisma.sale.findMany({
+        where: { businessId, createdAt: { gte: start, lte: end } },
+        include: { items: true },
+      }),
+      prisma.expense.findMany({
+        where: { businessId, createdAt: { gte: start, lte: end } },
+      }),
+      prisma.product.findMany({ where: { businessId } }),
+      prisma.customer.findMany({ where: { businessId } }),
+    ]);
+
+    const revenue = sales.reduce((sum, sale) => sum + Number(sale.amount), 0);
+    const totalExpenses = expenses.reduce((sum, expense) => sum + Number(expense.amount), 0);
+    const lowStock = products.filter(product => product.stock <= product.lowStockAt);
+
+    return res.json({
+      success: true,
+      report: {
+        start,
+        end,
+        salesCount: sales.length,
+        revenue,
+        expenses: totalExpenses,
+        estimatedProfit: revenue - totalExpenses,
+        lowStockCount: lowStock.length,
+        lowStockProducts: lowStock,
+        inventoryUnits: products.reduce((sum, product) => sum + product.stock, 0),
+        inventoryRetailValue: products.reduce((sum, product) => sum + product.stock * Number(product.price), 0),
+        customerDebt: customers.reduce((sum, customer) => sum + Number(customer.debt), 0),
+        sales,
+        expenseRecords: expenses,
+      },
+    });
+  } catch (error) {
+    console.error("Business report error:", error);
+    return res.status(500).json({ success: false, message: "Unable to generate report." });
+  }
+}
+export async function exportBusinessPDF(req: Request, res: Response) {
+  const businessId = await requireBusiness(req, res);
+  if (!businessId) return;
+
+  const start = new Date(String(req.query.start || new Date(new Date().setHours(0, 0, 0, 0))));
+  const end = new Date(String(req.query.end || new Date()));
+
+  if (isNaN(start.getTime()) || isNaN(end.getTime()) || start > end) {
+    return res.status(400).json({ success: false, message: "Invalid date range." });
+  }
+
+  try {
+    const [sales, expenses, products, customers] = await Promise.all([
+      prisma.sale.findMany({ where: { businessId, createdAt: { gte: start, lte: end } } }),
+      prisma.expense.findMany({ where: { businessId, createdAt: { gte: start, lte: end } } }),
+      prisma.product.findMany({ where: { businessId } }),
+      prisma.customer.findMany({ where: { businessId } }),
+    ]);
+
+    const revenue = sales.reduce((sum, s) => sum + Number(s.amount), 0);
+    const costs = expenses.reduce((sum, e) => sum + Number(e.amount), 0);
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", 'attachment; filename="market-os-report.pdf"');
+
+    const doc = new PDFDocument();
+    doc.pipe(res);
+    doc.fontSize(20).text("MARKET OS BUSINESS REPORT");
+    doc.moveDown();
+    doc.fontSize(11).text(`Period: ${start.toDateString()} - ${end.toDateString()}`);
+    doc.text(`Sales: ${sales.length}`);
+    doc.text(`Revenue: ${revenue.toFixed(2)}`);
+    doc.text(`Expenses: ${costs.toFixed(2)}`);
+    doc.text(`Estimated profit: ${(revenue - costs).toFixed(2)}`);
+    doc.text(`Inventory units: ${products.reduce((sum, p) => sum + p.stock, 0)}`);
+    doc.text(`Low-stock products: ${products.filter(p => p.stock <= 10).length}`);
+    doc.text(`Customer debt: ${customers.reduce((sum, c) => sum + Number(c.debt), 0).toFixed(2)}`);
+    doc.end();
+  } catch (error) {
+    console.error("PDF export error:", error);
+    if (!res.headersSent) res.status(500).json({ success: false, message: "PDF export failed." });
+  }
+}
+
+export async function exportBusinessExcel(req: Request, res: Response) {
+  const businessId = await requireBusiness(req, res);
+  if (!businessId) return;
+
+  const start = new Date(String(req.query.start || new Date(new Date().setHours(0, 0, 0, 0))));
+  const end = new Date(String(req.query.end || new Date()));
+
+  if (isNaN(start.getTime()) || isNaN(end.getTime()) || start > end) {
+    return res.status(400).json({ success: false, message: "Invalid date range." });
+  }
+
+  try {
+    const [sales, expenses, products] = await Promise.all([
+      prisma.sale.findMany({ where: { businessId, createdAt: { gte: start, lte: end } } }),
+      prisma.expense.findMany({ where: { businessId, createdAt: { gte: start, lte: end } } }),
+      prisma.product.findMany({ where: { businessId } }),
+    ]);
+
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet("Business Report");
+
+    sheet.addRows([
+      ["MARKET OS BUSINESS REPORT"],
+      ["Start", start.toISOString()],
+      ["End", end.toISOString()],
+      [],
+      ["Sales", "Customer", "Amount", "Date"],
+      ...sales.map(s => [s.product, s.customer, Number(s.amount), s.createdAt.toISOString()]),
+      [],
+      ["Expenses", "Category", "Amount", "Date"],
+      ...expenses.map(e => [e.description, e.category, Number(e.amount), e.createdAt.toISOString()]),
+      [],
+      ["Inventory", "Category", "Stock", "Unit price"],
+      ...products.map(p => [p.name, p.category, p.stock, Number(p.price)]),
+    ]);
+
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", 'attachment; filename="market-os-report.xlsx"');
+
+    await workbook.xlsx.write(res);
+    res.end();
+  } catch (error) {
+    console.error("Excel export error:", error);
+    if (!res.headersSent) res.status(500).json({ success: false, message: "Excel export failed." });
   }
 }
